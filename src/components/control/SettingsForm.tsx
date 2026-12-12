@@ -309,6 +309,7 @@ export function SettingsForm({ state, code, token, onDone }: { state: RoomState;
             </span>
           ))}
         </div>
+        <SourceHistory sources={settings.sources} code={code} token={token} />
         <RecentSources
           selected={settings.sources}
           onAdd={addSource}
@@ -1035,6 +1036,58 @@ function RecentSources({
           );
         })}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Histórico das tocadas: músicas tocadas nos últimos 30 dias com uma fonte
+ * ficam por último no sorteio. "Zerar histórico desta playlist" libera todas.
+ */
+function SourceHistory({ sources, code, token }: { sources: MusicSource[]; code: string; token: string }) {
+  const [open, setOpen] = useState(false);
+  const [msg, setMsg] = useState<Record<string, string>>({});
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const reset = async (key: string) => {
+    setConfirm(null);
+    setMsg((m) => ({ ...m, [key]: "Zerando…" }));
+    try {
+      const n = await api.historicoZerar(code, token, key);
+      setMsg((m) => ({ ...m, [key]: n ? `Histórico zerado (${n} música${n === 1 ? "" : "s"})` : "Não havia histórico" }));
+    } catch (e) {
+      setMsg((m) => ({ ...m, [key]: friendlyError(e) }));
+    }
+  };
+  return (
+    <div className="flex flex-col gap-2">
+      <button className="self-start text-sm text-white/70 underline hover:text-white" onClick={() => setOpen(!open)}>
+        {open ? "▾" : "▸"} Histórico das músicas tocadas
+      </button>
+      {open && (
+        <div className="flex flex-col gap-2 rounded-2xl bg-white/5 p-3">
+          <p className="text-sm text-white/70">
+            Músicas tocadas nos últimos 30 dias com uma fonte ficam por último no sorteio (só voltam se faltar música nova).
+          </p>
+          {sources.map((s) => {
+            const key = `${s.type}:${s.id}`;
+            return (
+              <div key={key} className="flex flex-wrap items-center gap-2">
+                <span className="text-white/60 text-sm">{SOURCE_KIND[s.type]}</span>
+                <span className="text-lg">{s.label}</span>
+                {confirm === key ? (
+                  <>
+                    <Button variant="secondary" onClick={() => reset(key)}>Confirmar</Button>
+                    <Button variant="secondary" onClick={() => setConfirm(null)}>Cancelar</Button>
+                  </>
+                ) : (
+                  <Button variant="secondary" onClick={() => setConfirm(key)}>Zerar histórico desta playlist</Button>
+                )}
+                {msg[key] && <span className="text-sm text-white/70">{msg[key]}</span>}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

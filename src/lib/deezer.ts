@@ -216,6 +216,8 @@ function getAlbum(id: number | undefined): Promise<DzAlbum | null> {
   if (!p) {
     p = dz<DzAlbum>(`/album/${id}`).catch(() => null);
     albumCache.set(id, p);
+    // falhou (ex.: limite de pedidos do Deezer): não guarda, tenta de novo na próxima
+    p.then((a) => a || albumCache.delete(id));
     if (albumCache.size > 3000) albumCache.delete(albumCache.keys().next().value!);
   }
   return p;
@@ -448,17 +450,6 @@ async function loadSource(src: MusicSource): Promise<SourcePool> {
   throw new Error("Fonte desconhecida");
 }
 
-/**
- * Junta as faixas de todas as fontes, remove repetidas (mesmo ID ou mesmo
- * título+artista), descarta faixas sem prévia e sorteia N músicas de forma
- * equilibrada: as fontes se revezam (rodízio), então uma playlist de 200
- * não engole uma de 20. Com o filtro de versões, descarta ao vivo, acústico,
- * remix, karaokê, covers, regravações… e faixas de coletâneas.
- *
- * Letras (modo "Só pela letra"): lyricsNeed = quantas músicas COM letra a
- * partida precisa (as rodadas de letra). As sem letra só entram até completar
- * as outras (count - lyricsNeed); depois disso, só entram músicas com letra.
- */
 /** Limite de músicas consultadas na LRCLIB por lista (para não demorar demais). */
 const MAX_LYRICS_LOOKUPS = 220;
 /** Consultas de letra em paralelo (a LRCLIB é gratuita: sem exagero). */
@@ -479,42 +470,186 @@ async function mapLimit<T, R>(items: T[], n: number, fn: (x: T, i: number) => Pr
   return out;
 }
 
+/** Gêneros consultados por sorteio (álbuns no Deezer; ficam no cache de álbuns). */
+const GENRE_LOOKUPS = 100;
+/** Álbuns consultados em paralelo (o Deezer limita ~50 pedidos a cada 5 s). */
+const GENRE_PARALLEL = 6;
+/** Mesmo artista: no mínimo tantas músicas entre uma e outra (ou todos os artistas antes, se forem menos). */
+const ARTIST_GAP = 5;
+
+/** Chave da fonte no histórico: "type:id" (ex.: "playlist:1111141961"). */
+export const sourceKey = (s: Pick<MusicSource, "type" | "id">) => `${s.type}:${s.id}`;
+
+/** Tocadas nos últimos 30 dias, por fonte: "type:id" -> (deezer_id -> quando, ms). */
+async function recentPlays(keys: string[]): Promise<Map<string, Map<number, number>>> {
+  const out = new Map<string, Map<number, number>>();
+  if (!keys.length) return out;
+  try {
+    const { data, error } = await supabaseServer().rpc("npl_historico_recentes", { p_playlists: keys });
+    if (error) throw error;
+    for (const h of (data ?? []) as { p: string; t: number; at: string }[]) {
+      let m = out.get(h.p);
+      if (!m) out.set(h.p, (m = new Map()));
+      m.set(Number(h.t), Date.parse(h.at));
+    }
+  } catch {
+    // sem histórico (banco fora do ar): sorteia como se todas fossem novas
+  }
+  return out;
+}
+
+/**
+ * Intercala grupos na proporção do tamanho de cada um: 20 de pagode, 20 de
+ * sertanejo e 20 de rock saem misturados, sem sequência de um só. A ordem
+ * dentro de cada grupo é mantida.
+ */
+function interleave<T>(groups: T[][]): T[] {
+  const placed: { x: T; pos: number }[] = [];
+  for (const g of groups) {
+    const off = Math.random();
+    g.forEach((x, i) => placed.push({ x, pos: (i + off + (Math.random() - 0.5) * 0.8) / g.length }));
+  }
+  return placed.sort((a, b) => a.pos - b.pos).map((p) => p.x);
+}
+
+function groupBy<T>(items: T[], keyOf: (x: T) => string): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const x of items) {
+    const k = keyOf(x);
+    const g = groups.get(k);
+    if (g) g.push(x);
+    else groups.set(k, [x]);
+  }
+  return [...groups.values()];
+}
+
+const artistKeyOf = (t: DzTrack) => norm(t.artist?.name ?? "") || String(t.artist?.id ?? "?");
+
+/** Quantas músicas, no mínimo, entre duas do mesmo artista (menos artistas que isso: todos antes de repetir). */
+const artistGapFor = (tracks: DzTrack[]) => Math.min(ARTIST_GAP, Math.max(0, new Set(tracks.map(artistKeyOf)).size - 1));
+
+/** Reordena (o mínimo possível) para não repetir artista antes do intervalo. */
+function keepArtistGap(tracks: DzTrack[]): DzTrack[] {
+  const gap = artistGapFor(tracks);
+  if (!gap) return tracks;
+  const rest = [...tracks];
+  const out: DzTrack[] = [];
+  while (rest.length) {
+    const recent = new Set(out.slice(Math.max(0, out.length - gap)).map(artistKeyOf));
+    const i = Math.max(0, rest.findIndex((t) => !recent.has(artistKeyOf(t))));
+    out.push(rest.splice(i, 1)[0]);
+  }
+  return out;
+}
+
+/**
+ * Ordem de uma fonte: gêneros (do álbum no Deezer) alternados na proporção de
+ * cada um e artistas espalhados dentro de cada gênero. Sem gênero: só o artista.
+ */
+function varied(tracks: DzTrack[], genres: Map<number, string | null>): DzTrack[] {
+  const byGenre = groupBy(shuffle(tracks), (t) => genres.get(t.id) ?? "?");
+  const mixed = interleave(byGenre.map((g) => interleave(groupBy(g, artistKeyOf))));
+  return keepArtistGap(mixed);
+}
+
+/**
+ * Sorteio de N músicas das fontes da sala:
+ *  - Fontes revezando: a cada volta, uma música de cada fonte, numa ordem
+ *    sorteada de novo a cada volta (uma playlist de 200 não engole uma de 20).
+ *    Se uma fonte acaba, seguem as outras.
+ *  - Dentro de cada fonte: gêneros alternados na proporção e artistas
+ *    espalhados; o mesmo artista só volta depois de 5 músicas (ou de todos os
+ *    artistas, se forem menos de 5).
+ *  - Tocadas nos últimos 30 dias com aquela fonte ficam por último (só entram
+ *    se faltar música nova; as tocadas há mais tempo primeiro).
+ *  - Sem repetidas (mesmo ID ou mesmo título+artista) e, com o filtro de
+ *    versões, sem ao vivo, acústico, remix, karaokê, covers, regravações… nem
+ *    faixas de coletâneas.
+ *
+ * Letras (modo "Só pela letra"): lyricsNeed = quantas músicas COM letra a
+ * partida precisa (as rodadas de letra). As sem letra só entram até completar
+ * as outras (count - lyricsNeed); depois disso, só entram músicas com letra.
+ */
 export async function buildTrackList(sources: MusicSource[], count: number, versionFilter = true, lyricsNeed = 0) {
   const need = Math.max(0, Math.min(count, Math.floor(lyricsNeed)));
   const warnings: string[] = [];
-  const pools: DzTrack[][] = [];
-  const poolSource: SourceRef[] = [];
-  const results = await Promise.allSettled(sources.map(loadSource));
+  const loaded: { tracks: DzTrack[]; head: number; src: SourceRef; key: string }[] = [];
+  const [results, history] = await Promise.all([
+    Promise.allSettled(sources.map(loadSource)),
+    recentPlays(sources.map(sourceKey)),
+  ]);
   results.forEach((r, i) => {
     if (r.status === "fulfilled") {
-      // filtros primeiro; depois sorteia entre as "head" primeiras e deixa o resto (em ordem) para completar
       const ok = r.value.tracks.filter((t) => t.preview && t.readable !== false && !(versionFilter && isOtherVersion(t)));
-      pools.push([...shuffle(ok.slice(0, r.value.head)), ...ok.slice(r.value.head)]);
-      poolSource.push({ type: sources[i].type, id: String(sources[i].id), label: String(sources[i].label ?? "").slice(0, 200) });
+      loaded.push({
+        tracks: ok,
+        head: r.value.head,
+        src: { type: sources[i].type, id: String(sources[i].id), label: String(sources[i].label ?? "").slice(0, 200) },
+        key: sourceKey(sources[i]),
+      });
     } else warnings.push(`Não consegui carregar "${sources[i].label}": ${(r.reason as Error).message}`);
   });
 
-  // rodízio entre as fontes (ordem das fontes sorteada a cada volta), sem repetidas
+  // de quais fontes veio cada música (mesmo ID ou mesmo título+artista): histórico das tocadas
+  const songKey = (t: DzTrack) => `${norm(t.title_short ?? t.title)}|${norm(t.artist?.name ?? "")}`;
+  const keysBySong = new Map<string, Set<string>>();
+  const keysById = new Map<number, Set<string>>();
+  for (const l of loaded)
+    for (const t of l.tracks) {
+      for (const [map, k] of [[keysById, t.id], [keysBySong, songKey(t)]] as [Map<number | string, Set<string>>, number | string][]) {
+        const set = map.get(k) ?? new Set<string>();
+        set.add(l.key);
+        map.set(k, set);
+      }
+    }
+  const originsOf = (t: DzTrack) => [...new Set([...(keysById.get(t.id) ?? []), ...(keysBySong.get(songKey(t)) ?? [])])];
+
+  // cada fonte: novas (gêneros e artistas variados) e, por último, as tocadas há pouco (mais antigas primeiro)
+  const lookN = Math.max(15, Math.min(Math.ceil(count / Math.max(1, loaded.length)) * 2 + 10, Math.floor(GENRE_LOOKUPS / Math.max(1, loaded.length))));
+  const tiers = await Promise.all(
+    loaded.map(async (l) => {
+      const played = history.get(l.key) ?? new Map<number, number>();
+      const fresh = l.tracks.filter((t) => !played.has(t.id));
+      const head = shuffle(fresh.slice(0, l.head));
+      const tail = fresh.slice(l.head); // artista: completa com as seguintes do top, na ordem
+      const look = head.slice(0, lookN);
+      const albums = await mapLimit(look, GENRE_PARALLEL, (t) => getAlbum(t.album?.id));
+      const genres = new Map(look.map((t, i) => [t.id, genreOf(albums[i])]));
+      const old = l.tracks.filter((t) => played.has(t.id)).sort((a, b) => played.get(a.id)! - played.get(b.id)!);
+      return {
+        fresh: [...varied(look, genres), ...keepArtistGap(head.slice(lookN)), ...tail],
+        old: keepArtistGap(old),
+      };
+    }),
+  );
+
+  // rodízio entre as fontes (ordem sorteada a cada volta), sem repetidas: primeiro as novas de
+  // todas as fontes, depois as tocadas há pouco. Na emenda das fontes também respeita o artista.
   const seenIds = new Set<number>();
   const seenKeys = new Set<string>();
+  const globalGap = artistGapFor(loaded.flatMap((l) => l.tracks));
+  const recentArtists: string[] = [];
   function* candidates(): Generator<{ t: DzTrack; src: SourceRef }> {
-    const cursors = pools.map(() => 0);
-    for (;;) {
-      let any = false;
-      for (const i of shuffle(pools.map((_, k) => k))) {
-        const pool = pools[i];
-        while (cursors[i] < pool.length) {
-          const t = pool[cursors[i]++];
-          const key = `${norm(t.title_short ?? t.title)}|${norm(t.artist?.name ?? "")}`;
-          if (seenIds.has(t.id) || seenKeys.has(key)) continue;
+    for (const phase of ["fresh", "old"] as const) {
+      const queues = tiers.map((x) => [...x[phase]]);
+      for (;;) {
+        let any = false;
+        for (const i of shuffle(queues.map((_, k) => k))) {
+          const q = queues[i];
+          // tira da fila as que já saíram (por outra fonte)
+          for (let j = q.length - 1; j >= 0; j--) if (seenIds.has(q[j].id) || seenKeys.has(songKey(q[j]))) q.splice(j, 1);
+          if (!q.length) continue;
+          const recent = new Set(recentArtists.slice(Math.max(0, recentArtists.length - globalGap)));
+          const j = Math.max(0, q.slice(0, 8).findIndex((t) => !recent.has(artistKeyOf(t))));
+          const t = q.splice(j, 1)[0];
           seenIds.add(t.id);
-          seenKeys.add(key);
+          seenKeys.add(songKey(t));
+          recentArtists.push(artistKeyOf(t));
           any = true;
-          yield { t, src: poolSource[i] };
-          break;
+          yield { t, src: loaded[i].src };
         }
+        if (!any) break;
       }
-      if (!any) return;
     }
   }
 
@@ -543,10 +678,11 @@ export async function buildTrackList(sources: MusicSource[], count: number, vers
     });
     batch.forEach((t, i) => {
       if (!keep[i] || picked.length >= count) return;
-      if (verses[i]) picked.push({ ...toPicked(t, srcOf.get(t.id)), lyrics: verses[i]! });
+      const base = { ...toPicked(t, srcOf.get(t.id)), origins: originsOf(t) };
+      if (verses[i]) picked.push({ ...base, lyrics: verses[i]! });
       else if (without < count - need) {
         without++;
-        picked.push(toPicked(t, srcOf.get(t.id)));
+        picked.push(base);
       }
     });
   }
@@ -554,7 +690,8 @@ export async function buildTrackList(sources: MusicSource[], count: number, vers
   if (picked.length < count && picked.length > 0 && need === 0) {
     warnings.push(`Só encontrei ${picked.length} músicas com prévia nas fontes escolhidas.`);
   }
-  return { tracks: shuffle(picked), warnings, withLyrics: picked.filter((t) => t.lyrics).length };
+  // na ordem do sorteio (fontes revezando, gêneros e artistas variados, tocadas há pouco por último)
+  return { tracks: picked, warnings, withLyrics: picked.filter((t) => t.lyrics).length };
 }
 
 // Usados pelo gerador de perguntas do quiz (src/lib/quiz.ts)

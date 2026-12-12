@@ -29,6 +29,8 @@ import {
   tiebreakLeft,
   tiebreakOf,
   turnOf,
+  BUZZ_GUESSES_PER_PLAY,
+  buzzGateApplies,
 } from "@/lib/game";
 import { sharedSfx } from "@/lib/sfx";
 import type { Attempt, RoomState, Round, TiebreakState } from "@/lib/types";
@@ -561,9 +563,20 @@ function RoundView({ state, round, attempt, now, clipPlaying }: TvRoundViewProps
               {round.played_stage === 0 ? (quizOf(round) ? "🎧 A música vai tocar ao fundo…" : "🎧 Prontos? A música vai começar…") : obraOf(round) ? "⏸ Música parou" : "⏸ Trecho terminou"}
             </p>
           )}
-          <p className="font-display text-4xl text-white">
-            {contOf(round) ? "Sabe a próxima linha?" : quizOf(round) ? "Sabe a resposta?" : obraOf(round) ? "Sabe qual é a obra?" : "Sabe qual é?"} Aperte <b className="text-yellow-300">EU SEI!</b> no celular
-          </p>
+          {buzzGateApplies(state, round) && (round.buzz_guesses ?? 0) >= BUZZ_GUESSES_PER_PLAY ? (
+            <p className="npl-pop rounded-full bg-slate-600 px-8 py-3 font-display text-4xl text-white">
+              🔒 EU SEI! travado — aguarde a música tocar
+            </p>
+          ) : (
+            <p className="font-display text-4xl text-white">
+              {contOf(round) ? "Sabe a próxima linha?" : quizOf(round) ? "Sabe a resposta?" : obraOf(round) ? "Sabe qual é a obra?" : "Sabe qual é?"} Aperte <b className="text-yellow-300">EU SEI!</b> no celular
+            </p>
+          )}
+          {buzzGateApplies(state, round) && (round.buzz_guesses ?? 0) < BUZZ_GUESSES_PER_PLAY && (
+            <p className="rounded-full bg-emerald-500/25 border-2 border-emerald-400 px-6 py-1 font-display text-2xl text-emerald-200">
+              🟢 EU SEI! liberado · {BUZZ_GUESSES_PER_PLAY - (round.buzz_guesses ?? 0)} palpite{BUZZ_GUESSES_PER_PLAY - (round.buzz_guesses ?? 0) === 1 ? "" : "s"} neste trecho
+            </p>
+          )}
         </div>
       )}
       {round.status === "answering" && attempt && <TurnPanel state={state} round={round} attempt={attempt} now={now} clipPlaying={clipPlaying} />}

@@ -19,6 +19,7 @@ import {
   tiebreakLeft,
   tiebreakOf,
   turnOf,
+  buzzGated,
 } from "@/lib/game";
 import type { Attempt, RoomState, Round } from "@/lib/types";
 import { getMode } from "@/modes";
@@ -37,6 +38,7 @@ const REASONS: Record<string, string> = {
   tiebreak: "Só os times empatados jogam o desempate.",
   turns: "Não é a vez do seu time.",
   choice: "Responda pelos botões das alternativas.",
+  wait_play: "Aguarde a música tocar.",
 };
 
 export function RoundPhone({ state, ctx, round }: { state: RoomState; ctx: PhoneCtx; round: Round | null }) {
@@ -148,7 +150,9 @@ function BuzzButton({ state, ctx, round, now, onFeedback }: { state: RoomState; 
   const [pressed, setPressed] = useState(false);
   const lock = lockInfo(round, team.id, now);
   const lyrics = round.mode === "lyrics";
-  const locked = !!lock;
+  // já foram os 2 palpites deste trecho: travado para todos até a música tocar de novo
+  const gated = buzzGated(state, round);
+  const locked = !!lock || gated;
   const bg = locked ? "#64748b" : team.color;
 
   const press = async () => {
@@ -187,7 +191,13 @@ function BuzzButton({ state, ctx, round, now, onFeedback }: { state: RoomState; 
         } ${pressed ? "translate-y-3 shadow-[0_2px_0_rgba(0,0,0,0.35)]" : ""}`}
         style={{ background: bg, color: textOn(bg) }}
       >
-        {locked ? (
+        {gated ? (
+          <>
+            🔒
+            <br />
+            <span>Aguarde a música tocar</span>
+          </>
+        ) : locked ? (
           <>
             🔒
             <br />
@@ -198,7 +208,9 @@ function BuzzButton({ state, ctx, round, now, onFeedback }: { state: RoomState; 
         )}
       </button>
       <p className="font-display text-xl text-white/80">
-        {locked
+        {gated && !lock
+          ? "Já foram os 2 palpites deste trecho"
+          : locked
           ? lock!.waiting
             ? `Seu time errou — a contagem começa quando ${lyrics ? "o próximo verso aparecer" : "a música voltar"}`
             : "Seu time errou — espere a contagem"

@@ -44,6 +44,8 @@ type Prepared = {
   /** Instrumentos: músicas do cache usadas (atualiza o "último uso") e o segundo plano */
   stemsUsed: number[];
   stemsBg: StemsBg | null;
+  /** de quais fontes veio cada música sorteada (histórico das tocadas) */
+  origins: { deezer_id: number; playlists: string[] }[];
 };
 export type Progress = { label: string; done: number; total: number };
 
@@ -152,9 +154,11 @@ async function prepareMatch(
   let queueFull = false;
   let cloudWaking = false;
   let stemsEtaS: number | undefined;
+  let stemsPool: PickedTrack[] = [];
   if (wantS) {
     onProgress({ label: "Conferindo os instrumentos prontos…", done: 0, total: 0 });
     const srcPool = await deezer.pool(s.sources, s.versionFilter !== false).then((r) => r.tracks).catch(() => all);
+    stemsPool = srcPool;
     const st = await api.stemsStatus(srcPool.map((t) => t.deezer_id)).catch(() => null);
     workerOn = !!st?.worker?.alive;
     queuePaused = !!st?.global?.paused;
@@ -167,7 +171,8 @@ async function prepareMatch(
       cloudWaking = !!w?.configured;
     }
     const readyMap = new Map((st?.ready ?? []).map((r) => [r.deezer_id, r]));
-    const mixed = [...srcPool].sort(() => Math.random() - 0.5);
+    // já vem na ordem do sorteio (fontes revezando, gêneros e artistas variados, tocadas há pouco por último)
+    const mixed = [...srcPool];
     stemsReady = mixed
       .filter((t) => readyMap.has(t.deezer_id))
       .slice(0, wantS)
@@ -357,7 +362,10 @@ async function prepareMatch(
   onProgress(null);
   // o aviso de "poucas músicas" só interessa se faltou para as rodadas (não para as reservas)
   const warnings = [...obraWarn, ...w.filter((x) => !x.startsWith("Só encontrei") || all.length < plan.length - useO)];
-  return { tracks, rounds: ordered.length, warnings, short, only, background, stemsUsed, stemsBg };
+  const originsById = new Map<number, string[]>();
+  for (const t of [...all, ...stemsPool, ...tracks]) if (t.origins?.length) originsById.set(t.deezer_id, t.origins);
+  const origins = [...originsById].map(([deezer_id, playlists]) => ({ deezer_id, playlists }));
+  return { tracks, rounds: ordered.length, warnings, short, only, background, stemsUsed, stemsBg, origins };
 }
 
 /** Preparação em segundo plano em andamento (uma por aba; a nova cancela a anterior). */
@@ -472,6 +480,8 @@ export function useMatchStarter(state: RoomState, code: string, token: string) {
 
   const begin = async (p: Prepared) => {
     const r = await api.startMatch(code, token, p.tracks, p.rounds);
+    // histórico: no fim de cada música, ela fica registrada nas fontes de onde veio
+    void api.originsSet(code, token, p.origins).catch(() => {});
     if (p.warnings.length) setError(p.warnings.join(" "));
     // "Fontes recentes": as desta partida vão para o topo dos atalhos
     void api.sourcesUsed(code, token).catch(() => {});

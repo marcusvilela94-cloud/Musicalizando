@@ -179,6 +179,12 @@ const tracks = [1, 2, 3, 4, 5].map((i) => ({
   cover: "x",
 }));
 await rpc("npl_start_match", code, PRES, tracks);
+// de quais fontes veio cada música (histórico das tocadas)
+await fails(rpc("npl_origins_set", code, P(1), []), "not_owner");
+assert.equal(await rpc("npl_origins_set", code, PRES, [
+  { deezer_id: 1001, playlists: ["playlist:123", "artist:9", "playlist:123", "lixo"] },
+  { deezer_id: 1002, playlists: [] },
+]), 1);
 st = await rpc("npl_get_state", code);
 assert.equal(st.room.phase, "playing");
 assert.equal(st.rounds[0].reveal, null, "resposta escondida");
@@ -279,6 +285,18 @@ assert.equal(await rpc("npl_decide", code, PRES, ra0.attempt_id, false, false), 
 st = await rpc("npl_get_state", code);
 assert.equal(st.rounds[0].locks[B], undefined, "outro time errou: B liberado");
 assert.ok(st.rounds[0].locks[A], "A bloqueado");
+// 2 palpites neste trecho: EU SEI! travado para todos até a música tocar de novo
+assert.equal(st.rounds[0].buzz_guesses, 2);
+assert.equal((await rpc("npl_buzz", code, P(2), R)).reason, "wait_play", "2 palpites por trecho");
+await rpc("npl_play", code, PRES, R, 2, false); // repetir o mesmo trecho libera
+st = await rpc("npl_get_state", code);
+assert.equal(st.rounds[0].buzz_guesses, 0, "tocar de novo zera os palpites");
+// "Continuar" (fim da pausa) também libera
+await db.query("update npl_rounds set buzz_guesses = 2 where id = $1", [R]);
+await rpc("npl_pause", code, PRES, true);
+await rpc("npl_pause", code, PRES, false);
+st = await rpc("npl_get_state", code);
+assert.equal(st.rounds[0].buzz_guesses, 0, "continuar zera os palpites");
 const rb1 = await rpc("npl_buzz", code, P(2), R);
 assert.equal(rb1.ok, true, "B pode apertar");
 assert.equal(await rpc("npl_decide", code, PRES, rb1.attempt_id, false, false), "wrong");
@@ -298,6 +316,17 @@ assert.equal(st.rounds[0].status, "revealed");
 assert.equal(st.rounds[0].title_team_id, A);
 assert.equal(st.rounds[0].reveal.title, "Evidências (Ao Vivo)");
 assert.ok(st.rounds[0].reveal.artists.includes("Participação Especial"));
+// revelada: entra no histórico de cada fonte de onde veio
+let hist = await rpc("npl_historico_recentes", ["playlist:123", "artist:9", "playlist:999"]);
+assert.deepEqual(hist.map((h) => `${h.p}|${h.t}`).sort(), ["artist:9|1001", "playlist:123|1001"]);
+await db.query("insert into npl_historico_tocadas values ('playlist:999', 5, now() - interval '31 days')");
+hist = await rpc("npl_historico_recentes", ["playlist:999"]);
+assert.equal(hist.length, 0, "mais de 30 dias: apagado");
+assert.equal((await db.query("select count(*)::int as n from npl_historico_tocadas where playlist_id = 'playlist:999'")).rows[0].n, 0);
+await fails(rpc("npl_historico_zerar", code, P(1), "artist:9"), "not_owner");
+assert.equal(await rpc("npl_historico_zerar", code, PRES, "artist:9"), 1);
+hist = await rpc("npl_historico_recentes", ["playlist:123", "artist:9"]);
+assert.deepEqual(hist.map((h) => h.p), ["playlist:123"], "zerou só aquela fonte");
 assert.equal(st.teams.find((t) => t.id === A).score, 40 + 60);
 assert.equal(st.teams.find((t) => t.id === B).score, -40);
 

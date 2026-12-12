@@ -128,6 +128,12 @@ export const api = {
   stemsCollections: () => call<{ id: string; name: string; songs: number }[]>("npl_stems_collections_list", {}, false),
   /** Começou a partida: as fontes da sala viram as mais recentes. */
   sourcesUsed: (code: string, owner: string) => call<void>("npl_sources_used", { p_code: code, p_owner_token: owner }, false),
+  /** Começou a partida: de quais fontes veio cada música (para o histórico das tocadas). */
+  originsSet: (code: string, owner: string, items: { deezer_id: number; playlists: string[] }[]) =>
+    call<number>("npl_origins_set", { p_code: code, p_owner_token: owner, p_items: items }, false),
+  /** "Zerar histórico desta playlist": a fonte ("type:id") volta a sortear todas as músicas. */
+  historicoZerar: (code: string, owner: string, playlist: string) =>
+    call<number>("npl_historico_zerar", { p_code: code, p_owner_token: owner, p_playlist: playlist }, false),
   /** Tira da fila os pedidos que ainda não começaram (a atual e o cache ficam). */
   stemsTouch: (code: string, owner: string, ids: number[]) =>
     call<void>("npl_stems_touch", { p_code: code, p_owner_token: owner, p_ids: ids }, false),

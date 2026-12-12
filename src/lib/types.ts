@@ -88,6 +88,7 @@ export type PickedTrack = {
   album_id?: number | null; // usado só para montar as perguntas
   artist_id?: number | null;
   source?: SourceRef; // de qual fonte da sala a música veio
+  origins?: string[]; // todas as fontes da sala que têm a música ("type:id"; histórico das tocadas)
 };
 
 /** Tipos de pergunta do quiz. */
@@ -314,6 +315,7 @@ export type Round = {
   title_team_id: string | null;
   found: { artist?: string; title?: string }; // partes já descobertas
   locks: Record<string, TeamLock>; // team_id -> bloqueio (relógio do servidor)
+  buzz_guesses?: number; // "Quem sabe primeiro": palpites desde o último play (2 = EU SEI! travado)
   auction: Partial<AuctionState>; // vazio ({}) fora do leilão
   tiebreak?: Partial<TiebreakState>; // vazio ({}) fora do desempate
   lyrics?: Partial<LyricsState>; // vazio ({}) fora do modo letra

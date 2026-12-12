@@ -103,6 +103,18 @@ export function lockInfo(r: Round | null, teamId: string | null | undefined, now
   return ms > 0 ? { waiting: false, ms } : null;
 }
 
+/** "Quem sabe primeiro": palpites por trecho; depois disso o EU SEI! espera a música tocar de novo. */
+export const BUZZ_GUESSES_PER_PLAY = 2;
+const GUESS_MODES = ["classic", "lyrics", "continue", "obra", "stems"];
+
+/** Esta rodada conta palpites por trecho? (espelha npl_buzz_gated() no servidor) */
+export const buzzGateApplies = (s: RoomState, r: Round | null | undefined) =>
+  !!r && (s.room.settings.turnFormat ?? "buzz") === "buzz" && GUESS_MODES.includes(r.mode) && !turnOf(r);
+
+/** EU SEI! travado para todos até a música tocar de novo (já foram os palpites do trecho). */
+export const buzzGated = (s: RoomState, r: Round | null | undefined) =>
+  buzzGateApplies(s, r) && (r!.buzz_guesses ?? 0) >= BUZZ_GUESSES_PER_PLAY;
+
 /** Times bloqueados agora, com o tempo restante (ou aguardando a música). */
 export function lockedTeams(s: RoomState, r: Round | null, now: number) {
   return s.teams.flatMap((t) => {
